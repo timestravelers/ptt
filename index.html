@@ -75,7 +75,7 @@
 <body class="grid-bg flex flex-col min-h-screen">
 
   <!-- Hidden Audio Elements for Remote WebRTC Peers -->
-  <div id="remote-audio-container" class="hidden"></div>
+  <div id="remote-audio-container" class="sr-only" aria-hidden="true"></div>
 
   <!-- Toast Container -->
   <div id="toast-container" class="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-xs w-full pointer-events-none px-4 sm:px-0"></div>
@@ -969,9 +969,17 @@
           updateMicBadge(true);
           if (!silent) showToast('Mikrofon siap untuk WebRTC PTT', 'success');
 
-          // Attach to any existing WebRTC peers if needed
+          // Replace track on all active WebRTC calls so real mic audio replaces silent fallback
+          const newTrack = mediaStream.getAudioTracks()[0];
+          if (newTrack) {
+            replaceLocalAudioTrackOnAllCalls(newTrack);
+          }
           if (session && rtcState !== 'offline' && rtcState !== 'idle') {
-            remotePeers.forEach((_, pid) => callPeerMedia(pid));
+            remotePeers.forEach((_, pid) => {
+              if (!mediaCalls.has(pid) && shouldInitiateCall(pid)) {
+                callPeerMedia(pid);
+              }
+            });
           }
           return mediaStream;
         } catch (err) {
@@ -1132,7 +1140,6 @@
             });
             addLog('SYS', 'WebRTC', `Terhubung ke Host channel ${getChannelName(activeChannelId)}`);
             showToast('Terhubung ke ruang WebRTC!', 'success');
-            callPeerMedia(hubId);
           });
 
           conn.on('data', (msg) => handlePeerDataMessage(msg));
@@ -1264,7 +1271,7 @@
               role: info.role || 'USER',
               speaking: existing ? existing.speaking : false
             });
-            if (!mediaCalls.has(info.peerId)) {
+            if (!mediaCalls.has(info.peerId) && shouldInitiateCall(info.peerId)) {
               callPeerMedia(info.peerId);
             }
           });
@@ -1324,14 +1331,55 @@
         }
       }
 
+      function shouldInitiateCall(targetPeerId) {
+        if (!myPeerId || !targetPeerId) return false;
+        // Host always initiates to peers; between two regular peers, larger ID initiates
+        if (isHost) return true;
+        if (targetPeerId.startsWith('pttlinkhub-')) return false;
+        return myPeerId > targetPeerId;
+      }
+
+      function replaceLocalAudioTrackOnAllCalls(newTrack) {
+        if (!newTrack) return;
+        mediaCalls.forEach((call) => {
+          try {
+            const pc = call.peerConnection;
+            if (!pc) return;
+            const senders = pc.getSenders ? pc.getSenders() : [];
+            const audioSender = senders.find(s => s.track && s.track.kind === 'audio');
+            if (audioSender && audioSender.replaceTrack) {
+              audioSender.replaceTrack(newTrack).catch(() => {});
+            } else if (mediaStream && pc.addTrack) {
+              pc.addTrack(newTrack, mediaStream);
+            }
+          } catch (e) {}
+        });
+      }
+
+      function resumeAllRemoteAudio() {
+        document.querySelectorAll('#remote-audio-container audio').forEach(a => {
+          a.muted = !soundEnabled;
+          a.volume = 1.0;
+          if (a.paused && a.srcObject) {
+            a.play().catch(() => {});
+          }
+        });
+      }
+
       function callPeerMedia(targetPeerId) {
         if (!peer || !targetPeerId || targetPeerId === myPeerId) return;
         const streamToSend = mediaStream || getSilentFallbackStream();
         if (!streamToSend) return;
 
-        // Avoid duplicate calls
         const existing = mediaCalls.get(targetPeerId);
-        if (existing && existing.open) return;
+        if (existing && existing.open) {
+          // Ensure latest mic track is attached instead of leaving a stale silent track
+          if (mediaStream) {
+            const track = mediaStream.getAudioTracks()[0];
+            if (track) replaceLocalAudioTrackOnAllCalls(track);
+          }
+          return;
+        }
 
         try {
           const call = peer.call(targetPeerId, streamToSend);
@@ -1349,17 +1397,23 @@
       }
 
       function attachMediaCallHandlers(remotePeerId, call) {
+        const old = mediaCalls.get(remotePeerId);
+        if (old && old !== call) {
+          try { old.close(); } catch (e) {}
+        }
         mediaCalls.set(remotePeerId, call);
         call.on('stream', (remoteStream) => {
           attachRemoteAudioElement(remotePeerId, remoteStream);
+          const rp = remotePeers.get(remotePeerId);
+          addLog('SYS', rp ? rp.callsign : 'Peer', 'Jalur audio WebRTC tersambung');
         });
         call.on('close', () => {
           removeRemoteAudioElement(remotePeerId);
-          mediaCalls.delete(remotePeerId);
+          if (mediaCalls.get(remotePeerId) === call) mediaCalls.delete(remotePeerId);
         });
         call.on('error', () => {
           removeRemoteAudioElement(remotePeerId);
-          mediaCalls.delete(remotePeerId);
+          if (mediaCalls.get(remotePeerId) === call) mediaCalls.delete(remotePeerId);
         });
       }
 
@@ -1372,11 +1426,18 @@
           audio.id = `audio-${peerId}`;
           audio.autoplay = true;
           audio.playsInline = true;
+          audio.setAttribute('playsinline', '');
           container.appendChild(audio);
         }
         audio.srcObject = stream;
         audio.muted = !soundEnabled;
-        audio.play().catch(() => {});
+        audio.volume = 1.0;
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {
+            showToast('Ketuk layar/tombol suara agar audio lawan bicara terdengar', 'warning');
+          });
+        }
       }
 
       function removeRemoteAudioElement(peerId) {
@@ -1499,6 +1560,7 @@
         addLog('SYS', 'Sistem', `Masuk ke ruang ${roomId} menggunakan kode ${matched.code}`);
         startWaveformLoop();
         playPttStartBeep();
+        resumeAllRemoteAudio();
 
         // Try acquiring mic and connecting WebRTC immediately after user gesture
         await initMicrophone(true);
@@ -2074,9 +2136,7 @@
         icon.setAttribute('data-lucide', soundEnabled ? 'volume-2' : 'volume-x');
         icon.className = `w-4 h-4 ${soundEnabled ? 'text-emerald-400' : 'text-slate-500'}`;
         label.textContent = soundEnabled ? 'Audio ON' : 'Audio MUTE';
-        document.querySelectorAll('#remote-audio-container audio').forEach(a => {
-          a.muted = !soundEnabled;
-        });
+        resumeAllRemoteAudio();
         if (window.lucide) lucide.createIcons();
       });
 
