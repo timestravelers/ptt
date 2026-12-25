@@ -1,0 +1,33 @@
+{
+  "updatedAt": "2026-12-25",
+  "codes": [
+    {
+      "code": "PTT-101",
+      "label": "Unit Operasional",
+      "channel": "ch1",
+      "role": "USER",
+      "active": true
+    },
+    {
+      "code": "PTT-202",
+      "label": "Tim Logistik",
+      "channel": "ch2",
+      "role": "USER",
+      "active": true
+    },
+    {
+      "code": "PTT-911",
+      "label": "Tim Tanggap Darurat",
+      "channel": "ALL",
+      "role": "USER",
+      "active": true
+    },
+    {
+      "code": "ADM-999",
+      "label": "Komandan / Admin",
+      "channel": "ALL",
+      "role": "ADMIN",
+      "active": true
+    }
+  ]
+}
